@@ -1,0 +1,959 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>ADS-MSS | Monitoreo Geodésico Híbrido</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+    :root {
+      --bg-deep: #0d1117;
+      --panel-bg: rgba(13, 17, 23, 0.85);
+      --border-subtle: rgba(255, 255, 255, 0.06);
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: 'Inter', system-ui, sans-serif;
+      margin: 0;
+      background: #0d1117;
+      overflow: hidden;
+      color: #c9d1d9;
+    }
+    .glass-panel {
+      background: var(--panel-bg);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      border: 1px solid var(--border-subtle);
+      box-shadow: 0 8px 32px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.03);
+    }
+    .glass-panel-light {
+      background: rgba(255,255,255,0.04);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(255,255,255,0.08);
+    }
+    .toggle-btn { transition: all 0.2s ease; }
+    .toggle-btn.gnss-active {
+      background: rgba(86, 182, 194, 0.2);
+      border-color: rgba(86, 182, 194, 0.6);
+      box-shadow: 0 0 18px rgba(86, 182, 194, 0.3);
+      animation: gnssPulse 2s ease-in-out infinite;
+    }
+    .toggle-btn.insar-active {
+      background: rgba(167, 139, 250, 0.2);
+      border-color: rgba(167, 139, 250, 0.6);
+      box-shadow: 0 0 18px rgba(167, 139, 250, 0.3);
+      animation: insarPulse 2.5s ease-in-out infinite;
+    }
+    @keyframes gnssPulse {
+      0%, 100% { box-shadow: 0 0 18px rgba(86, 182, 194, 0.25); }
+      50% { box-shadow: 0 0 32px rgba(86, 182, 194, 0.55); }
+    }
+    @keyframes insarPulse {
+      0%, 100% { box-shadow: 0 0 18px rgba(167, 139, 250, 0.25); }
+      50% { box-shadow: 0 0 28px rgba(167, 139, 250, 0.5); }
+    }
+    .severity-0 { border-left: 3px solid #98c379; }
+    .severity-1 { border-left: 3px solid #d19a66; }
+    .severity-2 { border-left: 3px solid #e5c07b; }
+    .severity-3 { border-left: 3px solid #e06c75; animation: dangerPulse 1.2s ease-in-out infinite; }
+    @keyframes dangerPulse {
+      0%, 100% { border-left-color: #e06c75; box-shadow: 0 0 6px rgba(224,108,117,0.3); }
+      50% { border-left-color: #ffffff; box-shadow: 0 0 18px rgba(224,108,117,0.7); }
+    }
+    .scrollbar-thin::-webkit-scrollbar { width: 4px; }
+    .scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
+    .scrollbar-thin::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 2px; }
+    .font-mono { font-family: 'JetBrains Mono', 'Consolas', monospace; }
+  </style>
+</head>
+<body>
+  <div id="offline-warning" style="display: none; position: fixed; top: 0; left: 0; width: 100%; z-index: 1000; background: #e06c75; color: white; text-align: center; padding: 10px; font-family: monospace; font-weight: bold;">
+      NO HAY CONEXIÓN A INTERNET. LAS FUNCIONES DE SATÉLITE ESTÁN LIMITADAS.
+  </div>
+  <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.2.0",
+        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+        "three": "https://esm.sh/three@0.152.0",
+        "@react-three/fiber": "https://esm.sh/@react-three/fiber@8.13.0",
+        "@react-three/drei": "https://esm.sh/@react-three/drei@9.80.0",
+        "framer-motion": "https://esm.sh/framer-motion@10.16.4",
+        "d3": "https://esm.sh/d3@7",
+        "jspdf": "https://esm.sh/jspdf@2.5.1"
+      }
+    }
+  </script>
+  <div id="root"></div>
+  <script type="module">
+    import React, { useState, useEffect, useRef, useMemo, Suspense, useCallback } from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { Canvas, useFrame, useThree } from '@react-three/fiber';
+    import { OrbitControls, Html, useTexture } from '@react-three/drei';
+    import { motion, AnimatePresence } from 'framer-motion';
+    import * as THREE from 'three';
+    import * as d3 from 'd3';
+    import { jsPDF } from 'jspdf';
+    
+    window.onConnectivityChanged = function(isConnected) {
+        const warning = document.getElementById('offline-warning');
+        if (warning) {
+            warning.style.display = isConnected ? 'none' : 'block';
+        }
+    }
+
+    // ==================== WGS84 PARÁMETROS ====================
+    const WGS84 = {
+      a: 6378137.0, f: 1 / 298.257223563,
+      get b() { return this.a * (1 - this.f); },
+      get e2() { return 2 * this.f - this.f * this.f; },
+      get ep2() { return this.e2 / (1 - this.e2); },
+    };
+
+    function geocentricToGeodetic(x, y, z) {
+      const { a, e2, ep2, b } = WGS84;
+      const p = Math.sqrt(x * x + y * y);
+      const theta = Math.atan2(z * a, p * b);
+      const st = Math.sin(theta), ct = Math.cos(theta);
+      const lat = Math.atan2(z + ep2 * b * st * st * st, p - e2 * a * ct * ct * ct);
+      const lon = Math.atan2(y, x);
+      return { lat: lat * 180 / Math.PI, lon: lon * 180 / Math.PI };
+    }
+    function vec3ToLatLon(x, y, z) {
+      return geocentricToGeodetic(x * WGS84.a, y * WGS84.a, z * WGS84.b);
+    }
+    function latLonToVec3Sphere(lat, lon, altKm = 0) {
+      const r = 1 + altKm / 6371;
+      const phi = (90 - lat) * Math.PI / 180;
+      const theta = lon * Math.PI / 180;
+      return new THREE.Vector3(r * Math.sin(phi) * Math.cos(theta), r * Math.cos(phi), r * Math.sin(phi) * Math.sin(theta));
+    }
+
+    function latLonToVec3Flat(lat, lon, altKm = 0) {
+      const scale = 0.05;
+      return new THREE.Vector3(lon * scale, altKm * scale, -lat * scale);
+    }
+
+    function vincentyDistance(lat1, lon1, lat2, lon2) {
+      const { a, f, b } = WGS84;
+      const p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180;
+      const L = (lon2 - lon1) * Math.PI / 180;
+      const U1 = Math.atan((1 - f) * Math.tan(p1)), U2 = Math.atan((1 - f) * Math.tan(p2));
+      const sU1 = Math.sin(U1), cU1 = Math.cos(U1), sU2 = Math.sin(U2), cU2 = Math.cos(U2);
+      let lam = L;
+      for (let i = 0; i < 100; i++) {
+        const sl = Math.sin(lam), cl = Math.cos(lam);
+        const sS = Math.sqrt((cU2 * sl) ** 2 + (cU1 * sU2 - sU1 * cU2 * cl) ** 2);
+        if (sS === 0) return 0;
+        const cS = sU1 * sU2 + cU1 * cU2 * cl;
+        const sig = Math.atan2(sS, cS);
+        const sA = cU1 * cU2 * sl / sS;
+        const cSA = 1 - sA * sA;
+        const c2SM = cS - 2 * sU1 * sU2 / (cSA || 1e-12);
+        const C = f / 16 * cSA * (4 + f * (4 - 3 * cSA));
+        const lamP = lam;
+        lam = L + (1 - C) * f * sA * (sig + C * sS * (c2SM + C * cS * (-1 + 2 * c2SM * c2SM)));
+        if (Math.abs(lam - lamP) < 1e-12) break;
+      }
+      const sl = Math.sin(lam), cl = Math.cos(lam);
+      const sS = Math.sqrt((cU2 * sl) ** 2 + (cU1 * sU2 - sU1 * cU2 * cl) ** 2);
+      const cS = sU1 * sU2 + cU1 * cU2 * cl;
+      const sig = Math.atan2(sS, cS);
+      const sA = cU1 * cU2 * sl / sS;
+      const cSA = 1 - sA * sA;
+      const c2SM = cS - 2 * sU1 * sU2 / (cSA || 1e-12);
+      const uSq = cSA * (a * a - b * b) / (b * b);
+      const A = 1 + uSq / 16384 * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)));
+      const B = uSq / 1024 * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)));
+      const dS = B * sS * (c2SM + B / 4 * (cS * (-1 + 2 * c2SM * c2SM) - B / 6 * c2SM * (-3 + 4 * sS * sS) * (-3 + 4 * c2SM * c2SM)));
+      return b * A * (sig - dS);
+    }
+
+    function vincentyAzimuth(lat1, lon1, lat2, lon2) {
+      const { a, f } = WGS84;
+      const p1 = lat1 * Math.PI / 180, p2 = lat2 * Math.PI / 180;
+      const L = (lon2 - lon1) * Math.PI / 180;
+      const U1 = Math.atan((1 - f) * Math.tan(p1)), U2 = Math.atan((1 - f) * Math.tan(p2));
+      const sU1 = Math.sin(U1), cU1 = Math.cos(U1), sU2 = Math.sin(U2), cU2 = Math.cos(U2);
+      let lam = L;
+      for (let i = 0; i < 100; i++) {
+        const sl = Math.sin(lam), cl = Math.cos(lam);
+        const sS = Math.sqrt((cU2 * sl) ** 2 + (cU1 * sU2 - sU1 * cU2 * cl) ** 2);
+        if (sS === 0) return 0;
+        const cS = sU1 * sU2 + cU1 * cU2 * cl;
+        const sig = Math.atan2(sS, cS);
+        const sA = cU1 * cU2 * sl / sS;
+        const cSA = 1 - sA * sA;
+        const c2SM = cS - 2 * sU1 * sU2 / (cSA || 1e-12);
+        const C = f / 16 * cSA * (4 + f * (4 - 3 * cSA));
+        const lamP = lam;
+        lam = L + (1 - C) * f * sA * (sig + C * sS * (c2SM + C * cS * (-1 + 2 * c2SM * c2SM)));
+        if (Math.abs(lam - lamP) < 1e-12) break;
+      }
+      const sl = Math.sin(lam), cl = Math.cos(lam);
+      let az = Math.atan2(cU2 * sl, cU1 * sU2 - sU1 * cU2 * cl) * 180 / Math.PI;
+      return az < 0 ? az + 360 : az;
+    }
+
+    function displacementComponents(lat1, lon1, lat2, lon2) {
+      const dist = vincentyDistance(lat1, lon1, lat2, lon2);
+      const az = vincentyAzimuth(lat1, lon1, lat2, lon2);
+      const azRad = az * Math.PI / 180;
+      return { dist, azimuth: az, dNorth: dist * Math.cos(azRad), dEast: dist * Math.sin(azRad) };
+    }
+
+    function pointInPolygon(lat, lon, polygon) {
+      let inside = false;
+      for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+        const [li, oi] = polygon[i], [lj, oj] = polygon[j];
+        if ((oi > lon) !== (oj > lon) && lat < (lj - li) * (lon - oi) / (oj - oi) + li) inside = !inside;
+      }
+      return inside;
+    }
+
+    function generateGridPoints(polygon, spacingKm = 0.25) {
+      const pts = [];
+      const lats = polygon.map(p => p[0]), lons = polygon.map(p => p[1]);
+      const minLat = Math.min(...lats), maxLat = Math.max(...lats);
+      const minLon = Math.min(...lons), maxLon = Math.max(...lons);
+      const dLat = spacingKm / 111.32;
+      const dLon = spacingKm / (111.32 * Math.cos((minLat + maxLat) / 2 * Math.PI / 180));
+      for (let lat = minLat; lat <= maxLat; lat += dLat)
+        for (let lon = minLon; lon <= maxLon; lon += dLon)
+          if (pointInPolygon(lat, lon, polygon)) pts.push([lat, lon]);
+      return pts;
+    }
+
+    function getBoundingBox(polygon) {
+      const lats = polygon.map(p => p[0]), lons = polygon.map(p => p[1]);
+      return { minLat: Math.min(...lats), maxLat: Math.max(...lats), minLon: Math.min(...lons), maxLon: Math.max(...lons) };
+    }
+
+    function latLonToUTM(lat, lon) {
+      const { a, f, e2 } = WGS84;
+      const zone = Math.floor((lon + 180) / 6) + 1;
+      const lon0 = ((zone - 1) * 6 - 180 + 3) * Math.PI / 180;
+      const phi = lat * Math.PI / 180, lambda = lon * Math.PI / 180;
+      const k0 = 0.9996, n = f / (2 - f);
+      const n2 = n * n, n3 = n2 * n, n4 = n3 * n, n5 = n4 * n, n6 = n5 * n;
+      const A = a / (1 + n) * (1 + n2 / 4 + n4 / 64);
+      const alpha = [null,
+        0.5 * n - 2/3 * n2 + 5/16 * n3 + 41/180 * n4 - 127/288 * n5 + 7891/37800 * n6,
+        13/48 * n2 - 3/5 * n3 + 557/1440 * n4 + 281/630 * n5 - 1983433/1935360 * n6,
+        61/240 * n3 - 103/140 * n4 + 15061/26880 * n5 + 167603/181440 * n6,
+        49561/161280 * n4 - 179/168 * n5 + 6601661/7257600 * n6,
+        34729/80640 * n5 - 3418889/1995840 * n6,
+        212378941/319334400 * n6
+      ];
+      const t = Math.sinh(Math.atanh(Math.sin(phi)) - 2 * Math.sqrt(n) / (1 + n) * Math.atanh(2 * Math.sqrt(n) / (1 + n) * Math.sin(phi)));
+      const xi = Math.atan(t / Math.cos(lambda - lon0));
+      const eta = Math.atanh(Math.sin(lambda - lon0) / Math.sqrt(1 + t * t));
+      let x = 0, y = 0;
+      for (let j = 1; j <= 6; j++) {
+        x += alpha[j] * Math.sin(2 * j * xi) * Math.cosh(2 * j * eta);
+        y += alpha[j] * Math.cos(2 * j * xi) * Math.sinh(2 * j * eta);
+      }
+      return {
+        zone, easting: k0 * A * (eta + x) + 500000,
+        northing: k0 * A * (xi + y) + (lat < 0 ? 10000000 : 0),
+        hemisphere: lat >= 0 ? 'N' : 'S'
+      };
+    }
+
+    const SEVERITY_LEVELS = [
+      { max: 0.005, label: 'Estable (<5 mm)', color: '#98c379', bgClass: 'severity-0', icon: '●', hex: '#98c379' },
+      { max: 0.020, label: 'Precaución (5-20 mm)', color: '#d19a66', bgClass: 'severity-1', icon: '▲', hex: '#d19a66' },
+      { index: 0, max: 0.005, label: 'Estable (<5 mm)', color: '#98c379', bgClass: 'severity-0', icon: '●', hex: '#98c379' },
+      { index: 1, max: 0.020, label: 'Alerta (>5 mm)', color: '#e5c07b', bgClass: 'severity-1', icon: '■', hex: '#e5c07b' },
+      { index: 2, max: 0.100, label: 'Alerta (20-100 mm)', color: '#e5c07b', bgClass: 'severity-2', icon: '■', hex: '#e5c07b' },
+      { index: 3, max: Infinity, label: 'Peligro (>100 mm)', color: '#e06c75', bgClass: 'severity-3', icon: '⬟', hex: '#e06c75' },
+    ];
+    function getSeverity(m) { for (const s of SEVERITY_LEVELS) if (m <= s.max) return s; return SEVERITY_LEVELS[3]; }
+
+    function DashboardPanel({ displacements, project, eventLog }) {
+      const avgDisp = useMemo(() => displacements.length > 0 ? (displacements.reduce((s, d) => s + d.magnitude, 0) / displacements.length) * 1000 : 0, [displacements]);
+      const cumRisk = useMemo(() => displacements.reduce((s, d) => s + (d.severity?.index || 0), 0), [displacements]);
+      const svgRef = useRef();
+      
+      useEffect(() => {
+        if (!svgRef.current || displacements.length === 0) return;
+        const svg = d3.select(svgRef.current);
+        svg.selectAll('*').remove();
+        const width = 250; const height = 80;
+        const x = d3.scaleLinear().domain([0, Math.max(1, displacements.length - 1)]).range([0, width]);
+        const y = d3.scaleLinear().domain([0, d3.max(displacements, d => d.magnitude) || 0.1]).range([height, 0]);
+        const line = d3.line().x((d, i) => x(i)).y(d => y(d.magnitude));
+        svg.append('path').datum(displacements).attr('d', line).attr('fill', 'none').attr('stroke', '#61afef').attr('stroke-width', 2);
+      }, [displacements]);
+
+      const generatePDF = () => {
+        const doc = new jsPDF();
+        doc.text(`Informe ${project?.name || 'Proyecto'}`, 10, 10);
+        doc.text(`AVG DISP: ${avgDisp.toFixed(2)} mm`, 10, 20);
+        doc.text(`CUM RISK: ${cumRisk}`, 10, 30);
+        doc.text('Eventos recientes:', 10, 40);
+        eventLog.slice(0, 10).forEach((e, i) => {
+          doc.text(`- Punto ${e.pointIndex + 1}: ${e.time} - ${(e.magnitude * 1000).toFixed(1)} mm`, 15, 50 + i * 10);
+        });
+        doc.save(`${project?.id || 'proyecto'}_report.pdf`);
+      };
+
+      return React.createElement('div', { className: 'glass-panel absolute bottom-4 right-4 p-4 rounded-2xl w-72 text-white' },
+        React.createElement('div', { className: 'text-sm font-bold text-white/80 font-mono mb-2' }, '📊 DASHBOARD'),
+        React.createElement('div', { className: 'grid grid-cols-2 gap-4 mb-3' },
+          React.createElement('div', null, React.createElement('div', { className: 'text-[10px] text-white/50 font-mono' }, 'AVG DISP'), React.createElement('div', { className: 'text-lg font-bold font-mono text-cyan-300' }, `${avgDisp.toFixed(2)} mm`)),
+          React.createElement('div', null, React.createElement('div', { className: 'text-[10px] text-white/50 font-mono' }, 'CUM RISK'), React.createElement('div', { className: 'text-lg font-bold font-mono text-amber-300' }, cumRisk))
+        ),
+        React.createElement('svg', { ref: svgRef, width: 250, height: 80, className: 'w-full' }),
+        React.createElement('button', { onClick: generatePDF, className: 'mt-3 text-xs bg-cyan-900/40 text-cyan-200 px-2 py-1 rounded w-full font-mono' }, '📥 Descargar PDF')
+      );
+    }
+
+    function DisplacementChartModal({ pointIndex, events, onClose }) {
+      const chartRef = useRef();
+      const pointEvents = useMemo(() => events.filter(e => e.baselineIndex === pointIndex).sort((a,b) => new Date(a.timestamp) - new Date(b.timestamp)), [pointIndex, events]);
+
+      useEffect(() => {
+        if (!chartRef.current || pointEvents.length < 2) return;
+        const svg = d3.select(chartRef.current);
+        svg.selectAll('*').remove();
+        const width = 400; const height = 200;
+        const margin = { top: 20, right: 30, bottom: 30, left: 40 };
+        const x = d3.scaleTime().domain(d3.extent(pointEvents, d => new Date(d.timestamp))).range([margin.left, width - margin.right]);
+        const y = d3.scaleLinear().domain([0, d3.max(pointEvents, d => d.magnitude * 1000)]).range([height - margin.bottom, margin.top]);
+        
+        const line = d3.line().x(d => x(new Date(d.timestamp))).y(d => y(d.magnitude * 1000));
+        
+        svg.append('path').datum(pointEvents).attr('d', line).attr('fill', 'none').attr('stroke', '#61afef').attr('stroke-width', 2);
+        
+        svg.append('g').attr('transform', `translate(0, ${height - margin.bottom})`).call(d3.axisBottom(x).ticks(5));
+        svg.append('g').attr('transform', `translate(${margin.left}, 0)`).call(d3.axisLeft(y));
+      }, [pointEvents]);
+
+      return React.createElement('div', { className: 'modal-overlay absolute inset-0 z-50 flex items-center justify-center', style: { background: 'rgba(0,0,0,0.75)', backdropFilter: 'blur(12px)' }, onClick: onClose },
+        React.createElement('div', { className: 'glass-panel p-6 rounded-2xl w-[500px] text-white', onClick: e => e.stopPropagation() },
+          React.createElement('h3', { className: 'text-lg font-bold font-mono mb-4' }, `Historial Punto ${pointIndex + 1}`),
+          React.createElement('svg', { ref: chartRef, width: 400, height: 200, className: 'w-full' }),
+          React.createElement('button', { onClick: onClose, className: 'mt-4 w-full glass-panel-light text-white/70 px-4 py-2 rounded-lg font-mono' }, 'CERRAR')
+        )
+      );
+    }
+
+    function displacementColor(magnitude) {
+      const t = Math.min(1, magnitude / 0.15);
+      const r = Math.floor(56 + (224 - 56) * t);
+      const g = Math.floor(182 - (182 - 108) * t);
+      const b = Math.floor(194 - (194 - 117) * t);
+      return `#${r.toString(16).padStart(2,'0')}${g.toString(16).padStart(2,'0')}${b.toString(16).padStart(2,'0')}`;
+    }
+
+    const CHUQUICAMATA_POLYGON = [
+      [-22.2800, -68.9200], [-22.2750, -68.9000], [-22.2820, -68.8880],
+      [-22.2950, -68.8850], [-22.3050, -68.8920], [-22.3100, -68.9050],
+      [-22.3050, -68.9180], [-22.2950, -68.9250], [-22.2850, -68.9240],
+    ];
+
+    const PROJECTS = [
+      { id: 'chuqui', name: 'Chuquicamata', polygon: CHUQUICAMATA_POLYGON },
+      { id: 'escondida', name: 'Escondida', polygon: [[-24.26, -69.05], [-24.25, -69.02], [-24.28, -69.01], [-24.29, -69.04]] },
+      { id: 'pelambres', name: 'Los Pelambres', polygon: [[-31.7, -70.5], [-31.68, -70.47], [-31.72, -70.45], [-31.74, -70.48]] }
+    ];
+
+    const EARTH_TEXTURE_URL = 'https://eoimages.gsfc.nasa.gov/images/imagerecords/57000/57723/land_ocean_ice_cloud_2048.jpg';
+
+    // ==================== COMPONENTES 3D ====================
+    function Atmosphere() {
+      const mat = useMemo(() => new THREE.ShaderMaterial({
+        uniforms: {},
+        vertexShader: `varying vec3 vN; void main(){ vN=normalize(normalMatrix*normal); gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+        fragmentShader: `varying vec3 vN; void main(){ float i=pow(0.62-dot(vN,vec3(0,0,1)),2.5); gl_FragColor=vec4(0.45,0.65,0.85,0.25)*i; }`,
+        blending: THREE.AdditiveBlending, side: THREE.FrontSide, transparent: true, depthWrite: false,
+      }), []);
+      return React.createElement('mesh', { material: mat, scale: 1.015 }, React.createElement('sphereGeometry', { args: [1, 72, 72] }));
+    }
+
+    function Earth({ onEarthClick, clickEnabled }) {
+      const texture = useTexture(EARTH_TEXTURE_URL);
+      const meshRef = useRef();
+      const { camera, raycaster, gl } = useThree();
+      const handleClick = useCallback((ev) => {
+        if (!clickEnabled || !onEarthClick) return;
+        ev.stopPropagation();
+        const mouse = new THREE.Vector2(
+          (ev.clientX / gl.domElement.clientWidth) * 2 - 1,
+          -(ev.clientY / gl.domElement.clientHeight) * 2 + 1
+        );
+        raycaster.setFromCamera(mouse, camera);
+        const hits = raycaster.intersectObject(meshRef.current);
+        if (hits.length > 0) {
+          const p = hits[0].point;
+          const { lat, lon } = vec3ToLatLon(p.x, p.y, p.z);
+          onEarthClick(lat, lon);
+        }
+      }, [clickEnabled, onEarthClick, camera, raycaster, gl]);
+      return React.createElement('group', null,
+        React.createElement('mesh', { ref: meshRef, onClick: handleClick },
+          React.createElement('sphereGeometry', { args: [1, 72, 72] }),
+          React.createElement('meshStandardMaterial', { map: texture, roughness: 0.85, metalness: 0.05 })
+        ),
+        React.createElement(Atmosphere)
+      );
+    }
+
+    function GeoGrid() {
+      const lines = useMemo(() => {
+        const result = [];
+        for (let lat = -90; lat <= 90; lat += 0.02) {
+          const pts = []; for (let lon = -180; lon <= 180; lon += 0.5) pts.push(latLonToVec3Sphere(lat, lon, 0.0008));
+          const g = new THREE.BufferGeometry().setFromPoints(pts);
+          result.push(React.createElement('line', { key: `lat-${lat}` }, React.createElement('primitive', { object: g, attach: 'geometry' }), React.createElement('lineBasicMaterial', { color: '#ffffff', transparent: true, opacity: 0.06 })));
+        }
+        for (let lon = -180; lon <= 180; lon += 0.02) {
+          const pts = []; for (let lat = -90; lat <= 90; lat += 0.5) pts.push(latLonToVec3Sphere(lat, lon, 0.0008));
+          const g = new THREE.BufferGeometry().setFromPoints(pts);
+          result.push(React.createElement('line', { key: `lon-${lon}` }, React.createElement('primitive', { object: g, attach: 'geometry' }), React.createElement('lineBasicMaterial', { color: '#ffffff', transparent: true, opacity: 0.06 })));
+        }
+        return result;
+      }, []);
+      return React.createElement('group', null, lines);
+    }
+
+    function OrbitRing({ radius, inclination, color }) {
+      const pts = useMemo(() => {
+        const a = []; for (let i = 0; i <= 200; i++) { const ang = (i / 200) * Math.PI * 2; a.push(new THREE.Vector3(Math.cos(ang) * radius, Math.sin(ang) * radius, 0)); }
+        return a;
+      }, [radius]);
+      const ref = useRef();
+      useEffect(() => { if (ref.current) ref.current.rotation.x = THREE.MathUtils.degToRad(inclination); }, [inclination]);
+      return React.createElement('group', { ref }, React.createElement('line', null, React.createElement('bufferGeometry', { attach: 'geometry', setFromPoints: pts }), React.createElement('lineBasicMaterial', { color, transparent: true, opacity: 0.25 })));
+    }
+
+    function SimulatedSatellite({ sat, onClick, selected, hovered, onHover, showLabels }) {
+      const radius = 1 + sat.altitudeKm / 6371;
+      const omega = (2 * Math.PI) / (sat.periodMin * 60);
+      const [ang, setAng] = useState(0);
+      useFrame((_, d) => setAng(p => (p + omega * d) % (2 * Math.PI)));
+      const pos = useMemo(() => new THREE.Vector3(radius * Math.cos(ang), radius * Math.sin(ang), 0), [ang, radius]);
+      const ref = useRef();
+      useEffect(() => { if (ref.current) ref.current.rotation.x = THREE.MathUtils.degToRad(sat.inclination); }, [sat.inclination]);
+      const cc = selected ? '#FFF' : hovered ? '#FFD700' : sat.color;
+      const sc = selected ? 2 : hovered ? 1.6 : 1;
+      return React.createElement('group', { ref },
+        React.createElement('mesh', { position: [pos.x, pos.y, pos.z], scale: sc, onClick: e => { e.stopPropagation(); onClick(sat); }, onPointerOver: e => { e.stopPropagation(); onHover(sat.id, true); }, onPointerOut: () => onHover(sat.id, false) },
+          React.createElement('sphereGeometry', { args: [0.02, 12, 12] }), React.createElement('meshStandardMaterial', { color: cc, emissive: cc, emissiveIntensity: 0.6 })
+        ),
+        (hovered || showLabels) && React.createElement(Html, { distanceFactor: 12, style: { pointerEvents: 'none' } }, React.createElement('div', { className: 'glass-panel-light px-2 py-1 rounded text-xs text-white font-mono' }, sat.name))
+      );
+    }
+
+    function ISS({ onClick, selected, hovered, onHover, showLabels }) {
+      const [data, setData] = useState(null);
+      useEffect(() => {
+        const f = async () => { try { const r = await fetch('https://api.wheretheiss.at/v1/satellites/25544'); setData(await r.json()); } catch {} };
+        f(); const i = setInterval(f, 4000); return () => clearInterval(i);
+      }, []);
+      const pos = useMemo(() => data ? latLonToVec3Sphere(data.latitude, data.longitude, data.altitude) : new THREE.Vector3(1.06, 0, 0), [data]);
+      const c = selected ? '#FFF' : hovered ? '#FFD700' : '#FF6B6B';
+      return React.createElement('group', null,
+        React.createElement('mesh', { position: pos, scale: selected ? 2 : hovered ? 1.6 : 1, onClick: e => { e.stopPropagation(); onClick({ id: 'iss', name: 'ISS', realtime: true, ...data }); }, onPointerOver: e => { e.stopPropagation(); onHover('iss', true); }, onPointerOut: () => onHover('iss', false) },
+          React.createElement('sphereGeometry', { args: [0.025, 12, 12] }), React.createElement('meshStandardMaterial', { color: c, emissive: c, emissiveIntensity: 0.7 })
+        ),
+        (hovered || showLabels) && React.createElement(Html, { distanceFactor: 12, style: { pointerEvents: 'none' } }, React.createElement('div', { className: 'glass-panel-light px-2 py-1 rounded text-xs text-white font-mono' }, 'ISS'))
+      );
+    }
+
+    function StarsBackground() {
+      const g = useMemo(() => {
+        const bg = new THREE.BufferGeometry(); const v = [];
+        for (let i = 0; i < 800; i++) { const t = 2 * Math.PI * Math.random(), p = Math.acos(2 * Math.random() - 1), r = 14; v.push(r * Math.sin(p) * Math.cos(t), r * Math.sin(p) * Math.sin(t), r * Math.cos(p)); }
+        bg.setAttribute('position', new THREE.Float32BufferAttribute(v, 3)); return bg;
+      }, []);
+      return React.createElement('points', { geometry: g }, React.createElement('pointsMaterial', { color: '#ffffff', size: 0.025, transparent: true, opacity: 0.5 }));
+    }
+
+    function MinePolygon({ polygon, viewMode }) {
+      if (polygon.length < 3) return null;
+      const getPos = (la, lo, alt) => viewMode === 'globe' ? latLonToVec3Sphere(la, lo, alt) : latLonToVec3Flat(la, lo, alt);
+      const verts = []; polygon.forEach(([la, lo]) => { const p = getPos(la, lo, 0.0015); verts.push(p.x, p.y, p.z); });
+      const idx = []; for (let i = 1; i < polygon.length - 1; i++) idx.push(0, i, i + 1);
+      const fg = new THREE.BufferGeometry();
+      fg.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+      fg.setIndex(idx); fg.computeVertexNormals();
+      const allEdges = [];
+      for (let i = 0; i < polygon.length; i++) {
+        const [l1, o1] = polygon[i], [l2, o2] = polygon[(i + 1) % polygon.length];
+        const pts = []; for (let j = 0; j <= 40; j++) { const t = j / 40; pts.push(getPos(l1 + (l2 - l1) * t, o1 + (o2 - o1) * t, 0.002)); }
+        allEdges.push(React.createElement('line', { key: i }, React.createElement('bufferGeometry', { attach: 'geometry', setFromPoints: pts }), React.createElement('lineBasicMaterial', { color: '#c4956a', transparent: true, opacity: 0.9 })));
+      }
+      return React.createElement('group', null,
+        React.createElement('mesh', { geometry: fg }, React.createElement('meshStandardMaterial', { color: '#c4956a', transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false, roughness: 0.6 })),
+        allEdges
+      );
+    }
+
+    function MonitorPointMarkers({ points, severityMap, viewMode, onPointClick }) {
+      const getPos = (la, lo, alt) => viewMode === 'globe' ? latLonToVec3Sphere(la, lo, alt) : latLonToVec3Flat(la, lo, alt);
+      return React.createElement('group', null,
+        points.map((pt, i) => {
+          const pos = getPos(pt[0], pt[1], 0.004);
+          const sev = severityMap[i] || SEVERITY_LEVELS[0];
+          const size = sev.label.includes('Peligro') ? 0.016 : sev.label.includes('Alerta') ? 0.013 : 0.01;
+          return React.createElement('group', { key: i, onClick: () => onPointClick(i) },
+            React.createElement('mesh', { position: pos }, React.createElement('ringGeometry', { args: [size * 0.8, size, 24] }), React.createElement('meshBasicMaterial', { color: sev.hex, transparent: true, opacity: 0.7, side: THREE.DoubleSide })),
+            React.createElement('mesh', { position: pos }, React.createElement('sphereGeometry', { args: [size * 0.35, 8, 8] }), React.createElement('meshBasicMaterial', { color: sev.hex })),
+          );
+        })
+      );
+    }
+
+    function DisplacementVectors({ displacements, viewMode }) {
+      if (!displacements || displacements.length === 0) return null;
+      const getPos = (la, lo, alt) => viewMode === 'globe' ? latLonToVec3Sphere(la, lo, alt) : latLonToVec3Flat(la, lo, alt);
+      return React.createElement('group', null,
+        displacements.map((d, i) => {
+          if (!d || d.magnitude < 0.001) return null;
+          const from = getPos(d.baselineLat, d.baselineLon, 0.005);
+          const to = getPos(d.measuredLat, d.measuredLon, 0.005);
+          const dir = new THREE.Vector3().subVectors(to, from);
+          const len = dir.length();
+          if (len < 1e-8) return null;
+          dir.normalize();
+          const col = displacementColor(d.magnitude);
+          const mid = new THREE.Vector3().addVectors(from, dir.clone().multiplyScalar(len * 0.45));
+          const coneG = new THREE.ConeGeometry(0.005, Math.max(len * 0.5, 0.012), 6, 1);
+          const cone = new THREE.Mesh(coneG, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85 }));
+          cone.position.copy(mid);
+          cone.setRotationFromQuaternion(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir));
+          const lineG = new THREE.BufferGeometry().setFromPoints([from, to]);
+          return React.createElement('group', { key: i },
+            React.createElement('line', null, React.createElement('primitive', { object: lineG, attach: 'geometry' }), React.createElement('lineBasicMaterial', { color: col, transparent: true, opacity: 0.5 })),
+            React.createElement('primitive', { object: cone })
+          );
+        })
+      );
+    }
+
+    function HeatmapLayer({ points, displacements, opacity, viewMode }) {
+      const colorScale = useMemo(() => d3.scaleSequential(d3.interpolateInferno).domain([0, 0.1]), []);
+      const getPos = (la, lo, alt) => viewMode === 'globe' ? latLonToVec3Sphere(la, lo, alt) : latLonToVec3Flat(la, lo, alt);
+      return React.createElement('group', null,
+        points.map((pt, i) => {
+          const disp = displacements.find(d => d.baselineIndex === i);
+          const pos = getPos(pt[0], pt[1], 0.0025);
+          const color = disp ? colorScale(disp.magnitude) : '#222';
+          return React.createElement('mesh', { key: i, position: pos },
+            React.createElement('planeGeometry', { args: [0.015, 0.015] }),
+            React.createElement('meshBasicMaterial', { color, transparent: true, opacity, side: THREE.DoubleSide })
+          );
+        })
+      );
+    }
+
+    function InSARPointCloud({ points, viewMode }) {
+      if (!points || points.length === 0) return null;
+      const getPos = (la, lo, alt) => viewMode === 'globe' ? latLonToVec3Sphere(la, lo, alt) : latLonToVec3Flat(la, lo, alt);
+      return React.createElement('group', null,
+        points.map((p, i) => {
+          const pos = getPos(p.lat, p.lon, 0.0006);
+          const color = displacementColor(Math.abs(p.displacement) / 1000);
+          const opacity = Math.max(0.2, p.coherence || 0.7);
+          return React.createElement('mesh', { key: `insar-${i}`, position: pos },
+            React.createElement('sphereGeometry', { args: [0.003, 4, 4] }),
+            React.createElement('meshBasicMaterial', { color, transparent: true, opacity, depthTest: true })
+          );
+        })
+      );
+    }
+
+    function useInsarData(minePolygon, enabled) {
+      const [insarPoints, setInsarPoints] = useState([]);
+      const intervalRef = useRef(null);
+      useEffect(() => {
+        if (!enabled || minePolygon.length < 3) {
+          setInsarPoints([]);
+          if (intervalRef.current) clearInterval(intervalRef.current);
+          return;
+        }
+        const generateInsar = () => {
+          const bounds = getBoundingBox(minePolygon);
+          const pts = [];
+          const now = Date.now();
+          const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+          for (let i = 0; i < 400; i++) {
+            const lat = bounds.minLat + Math.random() * (bounds.maxLat - bounds.minLat);
+            const lon = bounds.minLon + Math.random() * (bounds.maxLon - bounds.minLon);
+            if (pointInPolygon(lat, lon, minePolygon)) {
+              pts.push({ 
+                lat, lon, 
+                displacement: (Math.random() - 0.5) * 60, 
+                coherence: 0.5 + Math.random() * 0.5,
+                timestamp: thirtyDaysAgo + Math.random() * (now - thirtyDaysAgo)
+              });
+            }
+          }
+          setInsarPoints(pts);
+        };
+        generateInsar();
+        intervalRef.current = setInterval(generateInsar, 8000);
+        return () => { if (intervalRef.current) clearInterval(intervalRef.current); };
+      }, [enabled, minePolygon]);
+      return insarPoints;
+    }
+
+    const SATELLITES = [
+      { id: 'hubble', name: 'Hubble', altitudeKm: 547, inclination: 28.5, periodMin: 95.42, color: '#FFD166' },
+      { id: 'gps', name: 'GPS IIR-11', altitudeKm: 20200, inclination: 55, periodMin: 718, color: '#EF476F' },
+      { id: 'starlink', name: 'Starlink-1013', altitudeKm: 550, inclination: 53, periodMin: 95.9, color: '#06D6A0' },
+    ];
+
+    function Scene({ onSatClick, selectedSat, clickEnabled, onEarthClick, minePolygon, monitorPoints, displacements, severityMap, showMine, glRef, insarPoints, showInsar, showHeatmap, heatmapOpacity, viewMode, onPointClick, showOrbits, showLabels }) {
+      const [hoveredId, setHoveredId] = useState(null);
+      const { gl } = useThree();
+      useEffect(() => { if (glRef) glRef.current = gl; }, [gl, glRef]);
+      return React.createElement(React.Fragment, null,
+        React.createElement(OrbitControls, { enableDamping: true, dampingFactor: 0.08, minDistance: 1.15, maxDistance: 7, autoRotate: !clickEnabled, autoRotateSpeed: 0.2 }),
+        React.createElement('ambientLight', { intensity: 0.25 }),
+        React.createElement('directionalLight', { position: [8, 5, 3], intensity: 0.9, color: '#ffffff' }),
+        React.createElement('directionalLight', { position: [-3, -2, -5], intensity: 0.3, color: '#8899bb' }),
+        React.createElement(Suspense, { fallback: React.createElement(Html, { center: true }, React.createElement('div', { className: 'text-white/70 text-xl font-mono' }, 'Cargando...')) },
+          React.createElement(Earth, { onEarthClick, clickEnabled })
+        ),
+        React.createElement(GeoGrid),
+        showOrbits && React.createElement(OrbitRing, { radius: 1 + 547 / 6371, inclination: 28.5, color: '#FFD166' }),
+        showOrbits && React.createElement(OrbitRing, { radius: 1 + 20200 / 6371, inclination: 55, color: '#EF476F' }),
+        showOrbits && React.createElement(OrbitRing, { radius: 1 + 550 / 6371, inclination: 53, color: '#06D6A0' }),
+        showOrbits && React.createElement(OrbitRing, { radius: 1 + 408 / 6371, inclination: 51.6, color: '#FF6B6B' }),
+        ...SATELLITES.map(s => React.createElement(SimulatedSatellite, { key: s.id, sat: s, onClick: onSatClick, selected: selectedSat?.id === s.id, hovered: hoveredId === s.id, onHover: (id, h) => setHoveredId(h ? id : null), showLabels })),
+        React.createElement(ISS, { onClick: onSatClick, selected: selectedSat?.id === 'iss', hovered: hoveredId === 'iss', onHover: (id, h) => setHoveredId(h ? id : null), showLabels }),
+        React.createElement(StarsBackground),
+        showMine && minePolygon.length >= 3 && React.createElement(MinePolygon, { polygon: minePolygon, viewMode }),
+        showMine && monitorPoints.length > 0 && React.createElement(MonitorPointMarkers, { points: monitorPoints, severityMap, viewMode, onPointClick }),
+        showMine && displacements.length > 0 && React.createElement(DisplacementVectors, { displacements, viewMode }),
+        showMine && monitorPoints.length > 0 && showHeatmap && React.createElement(HeatmapLayer, { points: monitorPoints, displacements, opacity: heatmapOpacity, viewMode }),
+        showInsar && insarPoints.length > 0 && React.createElement(InSARPointCloud, { points: insarPoints, viewMode }),
+      );
+    }
+
+    function TasksPanel({ tasks, onAddTask, onToggleTask, onClearCompleted }) {
+      const [text, setText] = useState('');
+      return React.createElement('div', { className: 'glass-panel absolute top-24 right-4 p-4 rounded-2xl w-72 text-white max-h-[70vh] overflow-y-auto scrollbar-thin space-y-3' },
+        React.createElement('div', { className: 'flex justify-between items-center mb-2' },
+          React.createElement('div', { className: 'text-sm font-bold text-white/80 font-mono' }, '📋 TAREAS'),
+          tasks.some(t => t.completed) && React.createElement('button', { onClick: onClearCompleted, className: 'text-[10px] text-red-400 hover:text-red-300 font-mono' }, 'LIMPIAR')
+        ),
+        React.createElement('div', { className: 'flex gap-2' },
+          React.createElement('input', { type: 'text', value: text, onChange: e => setText(e.target.value), placeholder: 'Nueva tarea...', className: 'flex-1 bg-white/5 border border-white/10 rounded px-2 py-1 text-xs text-white' }),
+          React.createElement('button', { onClick: () => { if(text) { onAddTask(text); setText(''); } }, className: 'bg-white/10 px-2 py-1 rounded text-xs' }, '+')
+        ),
+        React.createElement('div', { className: 'space-y-1' },
+          tasks.map(t => React.createElement('div', { key: t.id, className: 'flex items-center gap-2 text-xs font-mono', onClick: () => onToggleTask(t.id) },
+            React.createElement('span', { className: t.completed ? 'text-green-500' : 'text-white/30' }, t.completed ? '☑' : '☐'),
+            React.createElement('span', { className: t.completed ? 'line-through text-white/40' : '' }, t.text)
+          ))
+        )
+      );
+    }
+      return React.createElement('div', { className: 'glass-panel-light p-3 rounded-xl' },
+        React.createElement('div', { className: 'flex justify-between items-center mb-2' },
+          React.createElement('span', { className: 'text-xs font-semibold text-white/80 font-mono' }, `📸 REGISTRO (${events.length})`),
+          React.createElement('button', { onClick: onClearEvents, className: 'text-[10px] text-red-400/80 hover:text-red-300 font-mono' }, 'LIMPIAR')
+        ),
+        React.createElement('div', { className: 'max-h-44 overflow-y-auto space-y-1 scrollbar-thin' },
+          events.slice(-20).reverse().map((ev, i) => React.createElement('div', {
+            key: i, onClick: () => onViewEvent(ev),
+            className: 'flex items-center gap-2 p-2 rounded cursor-pointer hover:bg-white/5 transition-colors',
+            style: { borderLeft: `3px solid ${ev.severity?.hex || '#888'}` }
+          },
+            ev.image ? React.createElement('img', { src: ev.image, className: 'w-12 h-12 rounded object-cover flex-shrink-0 border border-white/10' }) :
+            React.createElement('div', { className: 'w-12 h-12 rounded bg-white/5 flex items-center justify-center text-sm' }, ev.severity?.icon || '●'),
+            React.createElement('div', { className: 'flex-1 min-w-0' },
+              React.createElement('div', { className: 'text-[11px] font-medium text-white truncate' }, `Punto ${ev.pointIndex + 1}`),
+              React.createElement('div', { className: 'text-[10px] text-white/50 font-mono' }, `${ev.time} · ${(ev.magnitude * 1000).toFixed(1)} mm`)
+            )
+          ))
+        )
+      );
+    }
+
+    function MineMonitorPanel({ monitorPoints, severityMap, terrestrialEnabled, satelliteEnabled, showHeatmap, onToggleHeatmap, heatmapOpacity, onSetHeatmapOpacity, viewMode, onToggleViewMode, showOrbits, onToggleOrbits, showLabels, onToggleLabels, insarDaysAgo, onSetInsarDaysAgo, onToggleTerrestrial, onToggleSatellite, projects, activeProject, onSelectProject, onClearAll, eventLog, onViewEvent, onClearEvents, plan, eventsUsed, maxEvents, onUpgrade, insarPoints }) {
+      const totalPoints = monitorPoints.length;
+      const dangerCount = Object.values(severityMap).filter(s => s && s.label.includes('Peligro')).length;
+      const pct = Math.min(100, Math.round((eventsUsed / maxEvents) * 100));
+      const isPro = plan === 'pro';
+
+      return React.createElement(motion.div, {
+        initial: { opacity: 0, x: -20 }, animate: { opacity: 1, x: 0 },
+        transition: { duration: 0.35, ease: 'easeOut' },
+        className: 'glass-panel absolute top-4 left-4 p-4 rounded-2xl w-80 text-white max-h-[92vh] overflow-y-auto scrollbar-thin space-y-3'
+      },
+        React.createElement('div', { className: 'flex items-center justify-between' },
+          React.createElement('span', { className: 'text-sm font-bold text-amber-400/80 font-mono' }, '⛏️ ADS-MSS'),
+          React.createElement('div', { className: 'flex gap-1' },
+            React.createElement('select', { 
+              value: activeProject?.id || '',
+              onChange: (e) => onSelectProject(projects.find(p => p.id === e.target.value)),
+              className: 'text-[10px] bg-amber-800/30 text-amber-300 px-2 py-1 rounded font-mono border-none outline-none' 
+            }, projects.map(p => React.createElement('option', { key: p.id, value: p.id }, p.name))),
+            React.createElement('button', { onClick: onClearAll, className: 'text-[10px] bg-red-900/20 hover:bg-red-800/40 px-2 py-1 rounded text-red-300 font-mono' }, 'RESET')
+          )
+        ),
+        React.createElement('div', { className: 'space-y-2' },
+          React.createElement('button', { onClick: onToggleViewMode, className: `toggle-btn w-full px-3 py-2 rounded-xl text-sm font-semibold border font-mono ${viewMode === 'flat' ? 'bg-blue-600/20 text-blue-300 border-blue-500/50' : 'text-white/50 border-white/15'}` }, viewMode === 'globe' ? '🌎 GLOBO' : '🗺️ 2D PLANO'),
+          React.createElement('div', { className: 'grid grid-cols-2 gap-2' },
+            React.createElement('button', { onClick: onToggleOrbits, className: `toggle-btn px-3 py-2 rounded-xl text-xs font-semibold border font-mono ${showOrbits ? 'bg-yellow-600/20 text-yellow-300 border-yellow-500/50' : 'text-white/50 border-white/15'}` }, '⭕ Órbitas'),
+            React.createElement('button', { onClick: onToggleLabels, className: `toggle-btn px-3 py-2 rounded-xl text-xs font-semibold border font-mono ${showLabels ? 'bg-yellow-600/20 text-yellow-300 border-yellow-500/50' : 'text-white/50 border-white/15'}` }, '🏷️ Etiquetas')
+          ),
+          React.createElement('button', { onClick: onToggleTerrestrial, className: `toggle-btn w-full px-3 py-2 rounded-xl text-sm font-semibold border font-mono ${terrestrialEnabled ? 'gnss-active text-cyan-300 border-cyan-500/50' : 'text-white/50 border-white/15'}` }, terrestrialEnabled ? '🛰️ GNSS ACTIVO' : '🛰️ GNSS (apagado)'),
+          React.createElement('button', { onClick: onToggleSatellite, className: `toggle-btn w-full px-3 py-2 rounded-xl text-sm font-semibold border font-mono ${satelliteEnabled ? 'insar-active text-purple-300 border-purple-500/50' : 'text-white/50 border-white/15'}` }, satelliteEnabled ? `🛸 InSAR ACTIVO (${insarPoints.length} pts)` : '🛸 InSAR (apagado)'),
+          satelliteEnabled && React.createElement('div', { className: 'px-2 pt-1' },
+              React.createElement('div', { className: 'text-[10px] text-white/50 font-mono mb-1' }, `Intervalo: ${insarDaysAgo} días`),
+              React.createElement('input', { type: 'range', min: 1, max: 30, step: 1, value: insarDaysAgo, onChange: (e) => onSetInsarDaysAgo(parseInt(e.target.value)), className: 'w-full h-1 bg-white/10 rounded-lg appearance-none cursor-pointer accent-purple-500' })
+          ),
+          React.createElement('button', { onClick: onToggleHeatmap, className: `toggle-btn w-full px-3 py-2 rounded-xl text-sm font-semibold border font-mono ${showHeatmap ? 'bg-orange-600/20 text-orange-300 border-orange-500/50' : 'text-white/50 border-white/15'}` }, showHeatmap ? '🔥 TOPOGRAFÍA ACTIVA' : '🔥 TOPOGRAFÍA (apagada)'),
+          showHeatmap && React.createElement('div', { className: 'px-2 pt-1' }, 
+              React.createElement('div', { className: 'text-[10px] text-white/50 font-mono mb-1' }, `Intensidad: ${(heatmapOpacity * 100).toFixed(0)}%`),
+              React.createElement('input', { type: 'range', min: 0.1, max: 1, step: 0.05, value: heatmapOpacity, onChange: (e) => onSetHeatmapOpacity(parseFloat(e.target.value)), className: 'w-full h-1 bg-white/10 rounded-lg appearance-none cursor-pointer accent-orange-500' })
+          )
+        ),
+        monitorPoints.length > 0 && React.createElement('div', { className: 'grid grid-cols-2 gap-2' },
+          React.createElement('div', { className: 'glass-panel-light p-2.5 rounded-lg text-center' },
+            React.createElement('div', { className: 'text-lg font-bold text-cyan-300 font-mono' }, totalPoints),
+            React.createElement('div', { className: 'text-[10px] text-white/40 font-mono' }, 'PUNTOS GNSS')
+          ),
+          React.createElement('div', { className: 'glass-panel-light p-2.5 rounded-lg text-center' },
+            React.createElement('div', { className: 'text-lg font-bold font-mono', style: { color: dangerCount > 0 ? '#e06c75' : '#98c379' } }, dangerCount),
+            React.createElement('div', { className: 'text-[10px] text-white/40 font-mono' }, 'EN PELIGRO')
+          )
+        ),
+        React.createElement(EventGallery, { events: eventLog, onViewEvent, onClearEvents }),
+        React.createElement('div', { className: 'glass-panel-light p-3 rounded-xl' },
+          React.createElement('div', { className: 'flex justify-between items-center mb-2' },
+            React.createElement('span', { className: 'text-xs font-semibold text-white/80 font-mono' }, isPro ? '💎 PRO' : '🆓 BÁSICO'),
+            React.createElement('span', { className: `text-[10px] px-2 py-0.5 rounded-full font-mono ${isPro ? 'bg-cyan-600/20 text-cyan-300' : 'bg-white/8 text-white/50'}` }, isPro ? 'ILIMITADO' : `${eventsUsed}/${maxEvents}`)
+          ),
+          !isPro && React.createElement('div', { className: 'mb-2' }, React.createElement('div', { className: 'h-1.5 bg-white/8 rounded-full' }, React.createElement('div', { className: 'h-full bg-gradient-to-r from-cyan-600 to-cyan-400 rounded-full', style: { width: `${pct}%` } }))),
+          !isPro && React.createElement('button', { onClick: onUpgrade, className: 'w-full bg-gradient-to-r from-cyan-700 to-blue-700 text-white text-xs font-bold py-2 rounded-lg font-mono' }, '⬆️ ACTUALIZAR PRO - $49/mes'),
+          React.createElement('div', { className: 'mt-2 text-[9px] text-white/25 text-center font-mono' }, isPro ? 'Ahorro: ~$15.000/mes' : 'Alternativa tradicional: $2.500/mes'),
+        ),
+      );
+    }
+
+    // ==================== APP PRINCIPAL ====================
+    function App() {
+      const [selectedSat, setSelectedSat] = useState(null);
+      const [terrestrialEnabled, setTerrestrialEnabled] = useState(false);
+      const [satelliteEnabled, setSatelliteEnabled] = useState(false);
+      const [showHeatmap, setShowHeatmap] = useState(true);
+      const [heatmapOpacity, setHeatmapOpacity] = useState(0.6);
+      const [viewMode, setViewMode] = useState('globe');
+      const [showOrbits, setShowOrbits] = useState(true);
+      const [showLabels, setShowLabels] = useState(true);
+      const [insarDaysAgo, setInsarDaysAgo] = useState(30);
+      const [selectedPointIndex, setSelectedPointIndex] = useState(null);
+      const [tasks, setTasks] = useState([]);
+      const [minePolygon, setMinePolygon] = useState([]);
+      const [activeProject, setActiveProject] = useState(null);
+      const [monitorPoints, setMonitorPoints] = useState([]);
+      const [baselinePositions, setBaselinePositions] = useState([]);
+      const [displacements, setDisplacements] = useState([]);
+      const [severityMap, setSeverityMap] = useState({});
+      const [eventLog, setEventLog] = useState([]);
+      const [polygonBuilding, setPolygonBuilding] = useState(false);
+      const [viewingEvent, setViewingEvent] = useState(null);
+      const [plan, setPlan] = useState('free');
+      const [eventsToday, setEventsToday] = useState(0);
+      const MAX_FREE_EVENTS = 50;
+      const scanTimerRef = useRef(null);
+      const glRef = useRef(null);
+      const lastCaptureTime = useRef(0);
+
+      const insarPoints = useInsarData(minePolygon, satelliteEnabled);
+
+      const addTask = (text) => setTasks(prev => [...prev, { id: Date.now(), text, completed: false }]);
+      const toggleTask = (id) => setTasks(prev => prev.map(t => t.id === id ? { ...t, completed: !t.completed } : t));
+      const clearCompletedTasks = () => setTasks(prev => prev.filter(t => !t.completed));
+
+      const captureCanvasImage = useCallback(() => {
+        if (!glRef.current) return null;
+        try { return glRef.current.domElement.toDataURL('image/jpeg', 0.9); } catch { return null; }
+      }, []);
+
+      const addEvent = useCallback((dispData) => {
+        if (plan === 'free' && eventsToday >= MAX_FREE_EVENTS) return;
+        let image = null;
+        if (glRef.current && Date.now() - lastCaptureTime.current > 2500) {
+          image = captureCanvasImage();
+          lastCaptureTime.current = Date.now();
+        }
+        const fullEvent = { ...dispData, image, id: Date.now() };
+        setEventLog(prev => [fullEvent, ...prev].slice(0, 200));
+        if (plan === 'free') setEventsToday(prev => prev + 1);
+      }, [plan, eventsToday, captureCanvasImage]);
+
+      const handleRealtimeUpdate = useCallback((dispData) => {
+        setDisplacements(prev => { const filtered = prev.filter(d => d.baselineIndex !== dispData.baselineIndex); return [...filtered, dispData]; });
+        setSeverityMap(prev => ({ ...prev, [dispData.baselineIndex]: dispData.severity }));
+        if (dispData.severity.label.includes('Peligro') || dispData.severity.label.includes('Alerta')) {
+          addEvent(dispData);
+          if (window.AndroidBridge && dispData.severity.label.includes('Peligro')) {
+            window.AndroidBridge.showNotification('¡PELIGRO!', `Punto ${dispData.baselineIndex + 1} en zona de peligro`);
+          }
+        }
+      }, [addEvent]);
+
+      useEffect(() => {
+        if (!terrestrialEnabled || monitorPoints.length === 0) {
+          if (scanTimerRef.current) clearInterval(scanTimerRef.current);
+          return;
+        }
+        scanTimerRef.current = setInterval(() => {
+          setBaselinePositions(prevBaseline => {
+            monitorPoints.forEach((pt, i) => {
+              const baseline = prevBaseline[i] || pt;
+              const baseNoise = 0.0008 + Math.random() * 0.003;
+              const riskFactor = (i % 7 === 0) ? 9 : (i % 5 === 0) ? 5 : 1;
+              const drift = baseNoise * riskFactor * (0.4 + Math.random() * 1.2);
+              const az = Math.random() * 360;
+              const azRad = az * Math.PI / 180;
+              const newLat = baseline[0] + drift * Math.cos(azRad) / 111320;
+              const newLon = baseline[1] + drift * Math.sin(azRad) / (111320 * Math.cos(baseline[0] * Math.PI / 180));
+              const comp = displacementComponents(baseline[0], baseline[1], newLat, newLon);
+              handleRealtimeUpdate({
+                baselineIndex: i, baselineLat: baseline[0], baselineLon: baseline[1],
+                measuredLat: newLat, measuredLon: newLon,
+                magnitude: comp.dist, azimuth: comp.azimuth,
+                dNorth: comp.dNorth, dEast: comp.dEast,
+                timestamp: new Date().toISOString(), severity: getSeverity(comp.dist),
+                time: new Date().toLocaleTimeString('es-CL'),
+              });
+            });
+            return prevBaseline;
+          });
+        }, 2000);
+        return () => { if (scanTimerRef.current) clearInterval(scanTimerRef.current); };
+      }, [terrestrialEnabled, monitorPoints, handleRealtimeUpdate]);
+
+      const loadProject = (project) => {
+        setActiveProject(project);
+        setMinePolygon(project.polygon);
+        const points = generateGridPoints(project.polygon, 0.25);
+        setMonitorPoints(points);
+        setBaselinePositions(points.map(p => [...p]));
+        setDisplacements([]); setSeverityMap({}); setEventLog([]); setEventsToday(0);
+      };
+
+      const clearAll = () => {
+        setActiveProject(null);
+        setTerrestrialEnabled(false); setSatelliteEnabled(false);
+        if (scanTimerRef.current) clearInterval(scanTimerRef.current);
+        setMinePolygon([]); setMonitorPoints([]); setBaselinePositions([]);
+        setDisplacements([]); setSeverityMap({}); setEventLog([]);
+        setPolygonBuilding(false); setEventsToday(0);
+      };
+
+      const handleEarthClick = useCallback((lat, lon) => {
+        if (polygonBuilding) setMinePolygon(prev => [...prev, [lat, lon]]);
+      }, [polygonBuilding]);
+
+      const finishPolygon = () => {
+        if (minePolygon.length >= 3) {
+          const points = generateGridPoints(minePolygon, 0.2);
+          setMonitorPoints(points);
+          setBaselinePositions(points.map(p => [...p]));
+          setDisplacements([]); setSeverityMap({}); setEventLog([]); setEventsToday(0);
+        }
+        setPolygonBuilding(false);
+      };
+
+      const exportEvent = (event) => {
+        const data = {
+          id: event.id, timestamp: event.timestamp, point: event.pointIndex + 1,
+          wgs84: { lat: event.baselineLat, lon: event.baselineLon },
+          utm: latLonToUTM(event.baselineLat, event.baselineLon),
+          displacement_mm: (event.magnitude * 1000).toFixed(3),
+          azimuth: event.azimuth.toFixed(3),
+          north_mm: (event.dNorth * 1000).toFixed(3), east_mm: (event.dEast * 1000).toFixed(3),
+          severity: event.severity?.label, image: event.image || null,
+        };
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a'); a.href = url; a.download = `evento-${event.id}.json`; a.click();
+        URL.revokeObjectURL(url);
+      };
+
+      const showMine = minePolygon.length >= 3;
+      const filteredInsarPoints = useMemo(() => insarPoints.filter(p => p.timestamp >= Date.now() - insarDaysAgo * 24 * 60 * 60 * 1000), [insarPoints, insarDaysAgo]);
+
+      return React.createElement('div', { className: 'relative w-full h-screen', style: { background: '#0d1117' } },
+        React.createElement(Canvas, {
+          camera: { position: [0, 0, 3.5], fov: 42 },
+          style: { background: '#0d1117' },
+          gl: { antialias: true, alpha: false, preserveDrawingBuffer: true },
+        },
+          React.createElement(Scene, {
+            onSatClick: setSelectedSat, selectedSat,
+            clickEnabled: polygonBuilding, onEarthClick: handleEarthClick,
+            minePolygon, monitorPoints, displacements, severityMap, showMine, glRef,
+            insarPoints: filteredInsarPoints, showInsar: satelliteEnabled, showHeatmap, heatmapOpacity, viewMode, onPointClick: setSelectedPointIndex, showOrbits, showLabels,
+          })
+        ),
+        React.createElement(MineMonitorPanel, {
+          monitorPoints, severityMap,
+          terrestrialEnabled, satelliteEnabled,
+          viewMode, onToggleViewMode: () => setViewMode(p => p === 'globe' ? 'flat' : 'globe'),
+          showHeatmap, onToggleHeatmap: () => setShowHeatmap(p => !p),
+          heatmapOpacity, onSetHeatmapOpacity: setHeatmapOpacity,
+          insarDaysAgo, onSetInsarDaysAgo: setInsarDaysAgo,
+          onToggleTerrestrial: () => setTerrestrialEnabled(p => !p),
+          onToggleSatellite: () => setSatelliteEnabled(p => !p),
+          onToggleOrbits: () => setShowOrbits(p => !p),
+          onToggleLabels: () => setShowLabels(p => !p),
+          showOrbits, showLabels,
+          projects: PROJECTS, activeProject, onSelectProject: loadProject, onClearAll: clearAll,
+          eventLog, onViewEvent: setViewingEvent, onClearEvents: () => setEventLog([]),
+          plan, eventsUsed: eventsToday, maxEvents: MAX_FREE_EVENTS, onUpgrade: () => setPlan('pro'),
+          insarPoints,
+        }),
+        React.createElement(TasksPanel, { tasks, onAddTask: addTask, onToggleTask: toggleTask, onClearCompleted: clearCompletedTasks }),
+        React.createElement(DashboardPanel, { displacements, project: activeProject, eventLog }),
+        React.createElement('div', { className: 'absolute top-4 right-4 flex flex-col gap-2' },
+          React.createElement('button', {
+            onClick: () => { if (polygonBuilding) finishPolygon(); else { setMinePolygon([]); setPolygonBuilding(true); } },
+            className: `toggle-btn glass-panel px-4 py-2 rounded-xl text-sm border font-mono ${polygonBuilding ? 'text-amber-300 border-amber-500/50' : 'text-white/60 border-white/15'}`,
+          }, polygonBuilding ? `🔨 PERÍMETRO (${minePolygon.length})` : '✏️ DEFINIR MINA'),
+          polygonBuilding && minePolygon.length >= 3 && React.createElement('button', { onClick: finishPolygon, className: 'toggle-btn glass-panel px-4 py-2 rounded-xl text-sm text-green-300 font-mono' }, '✅ GENERAR PUNTOS'),
+        ),
+        React.createElement('div', { className: 'glass-panel-light absolute bottom-6 left-6 px-3 py-2 rounded-lg flex gap-4 text-[10px] font-mono' },
+          SEVERITY_LEVELS.map(s => React.createElement('div', { key: s.label, className: 'flex items-center gap-1.5' },
+            React.createElement('span', { className: 'w-3 h-3 rounded-sm', style: { backgroundColor: s.hex } }),
+            React.createElement('span', { className: 'text-white/60' }, s.label.split(' ')[0])
+          ))
+        ),
+        Object.values(severityMap).some(s => s && s.label.includes('Peligro')) && React.createElement('div', { className: 'absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none z-50' },
+          React.createElement(motion.div, { animate: { opacity: [1, 0.3, 1] }, transition: { repeat: Infinity, duration: 1.2 }, className: 'bg-red-700/85 text-white px-10 py-5 rounded-2xl text-xl font-black font-mono' }, '🚨 PELIGRO 🚨')
+        ),
+        {selectedPointIndex !== null && React.createElement(DisplacementChartModal, { pointIndex: selectedPointIndex, events: eventLog, onClose: () => setSelectedPointIndex(null) })}
+        viewingEvent && React.createElement('div', { className: 'modal-overlay absolute inset-0 z-50 flex items-center justify-center', style: { background: 'rgba(0,0,0,0.75)', backdropFilter: 'blur(12px)' }, onClick: () => setViewingEvent(null) },
+          React.createElement('div', { className: 'glass-panel p-6 rounded-2xl w-[500px] max-h-[80vh] overflow-y-auto', onClick: e => e.stopPropagation() },
+            React.createElement('h3', { className: 'text-lg font-bold text-white font-mono mb-4' }, `Evento #${viewingEvent.pointIndex + 1}`),
+            viewingEvent.image && React.createElement('img', { src: viewingEvent.image, className: 'w-full rounded-xl mb-4' }),
+            React.createElement('div', { className: 'space-y-2 text-sm font-mono' },
+              ['Magnitud', `${(viewingEvent.magnitude * 1000).toFixed(2)} mm`],
+              ['Azimuth', `${viewingEvent.azimuth?.toFixed(2)}°`],
+              ['Norte', `${(viewingEvent.dNorth * 1000).toFixed(2)} mm`],
+              ['Este', `${(viewingEvent.dEast * 1000).toFixed(2)} mm`],
+            ].map(([l, v]) => React.createElement('div', { key: l, className: 'flex justify-between' }, React.createElement('span', { className: 'text-white/50' }, l), React.createElement('span', null, v)))),
+            React.createElement('div', { className: 'flex gap-3 mt-4' },
+              React.createElement('button', { onClick: () => exportEvent(viewingEvent), className: 'flex-1 bg-cyan-800/40 text-cyan-200 px-4 py-2 rounded-lg font-mono' }, '📋 EXPORTAR'),
+              React.createElement('button', { onClick: () => setViewingEvent(null), className: 'flex-1 glass-panel-light text-white/70 px-4 py-2 rounded-lg font-mono' }, 'CERRAR'),
+            ),
+          )
+        ),
+      );
+    }
+
+    createRoot(document.getElementById('root')).render(React.createElement(React.StrictMode, null, React.createElement(App)));
+  </script>
+</body>
+</html>
